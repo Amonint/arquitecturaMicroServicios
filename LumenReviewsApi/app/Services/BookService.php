@@ -22,8 +22,8 @@ class BookService
 
     public function __construct()
     {
-        $this->baseUri = config('services.books.base_uri');
-        $this->secret = config('services.books.secret');
+        $this->baseUri = 'http://localhost:8002'; // config('services.books.base_uri');
+        $this->secret = ''; // config('services.books.secret');
     }
 
     /**

@@ -10,8 +10,9 @@ Esta guía te ayudará a entender y extender el proyecto de arquitectura de micr
 4. [Integrar el Nuevo Servicio con el Gateway](#integrar-el-nuevo-servicio-con-el-gateway)
 5. [Consumir Otros Servicios desde el Nuevo Microservicio](#consumir-otros-servicios-desde-el-nuevo-microservicio)
 6. [Ejemplo Completo: Servicio de Reviews](#ejemplo-completo-servicio-de-reviews)
-7. [Pruebas y Validación](#pruebas-y-validación)
-8. [Mejores Prácticas](#mejores-prácticas)
+7. [Ejemplo Completo: Servicio de Ratings](#ejemplo-completo-servicio-de-ratings)
+8. [Pruebas y Validación](#pruebas-y-validación)
+9. [Mejores Prácticas](#mejores-prácticas)
 
 ---
 
@@ -38,6 +39,7 @@ arquitecturaMicroServicios/
 ├── LumenAuthorsApi/          # Microservicio de Autores
 ├── LumenBooksApi/            # Microservicio de Libros
 ├── LumenGatewayApi/          # API Gateway
+├── LumenRatingsApi/          # Microservicio de Ratings
 └── [TuNuevoServicio]/        # Tu nuevo microservicio
 ```
 
@@ -951,6 +953,629 @@ Una vez integrado con el Gateway, los endpoints serán:
 
 ---
 
+## Ejemplo Completo: Servicio de Ratings
+
+### Descripción del Servicio
+
+El servicio de Ratings permite a los usuarios calificar libros con un sistema de 1-5 estrellas. A diferencia del servicio de Reviews que permite comentarios extensos, este servicio se enfoca únicamente en calificaciones numéricas.
+
+**Características principales:**
+- Sistema de calificación de 1-5 estrellas
+- Un usuario solo puede calificar cada libro una vez (restricción única)
+- Validación que el libro existe antes de crear el rating
+- Validación que el usuario existe (opcional, dependiendo de tu implementación de usuarios)
+
+### Estructura del Servicio de Ratings
+
+```
+LumenRatingsApi/
+├── app/
+│   ├── Http/Controllers/
+│   │   └── RatingController.php
+│   ├── Services/
+│   │   ├── BookService.php
+│   │   └── UserService.php
+│   ├── Traits/
+│   │   ├── ApiResponser.php
+│   │   └── ConsumesExternalService.php
+│   ├── Rating.php
+│   └── Exceptions/Handler.php
+├── database/
+│   ├── migrations/
+│   │   └── 2026_01_13_161209_create_ratings_table.php
+│   └── ratings.sqlite
+├── routes/web.php
+└── .env
+```
+
+### Migración de Ratings
+
+```php
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+class CreateRatingsTable extends Migration
+{
+    public function up()
+    {
+        Schema::create('ratings', function (Blueprint $table) {
+            $table->increments('id');
+            $table->integer('rating')->unsigned(); // 1-5 rating
+            $table->integer('book_id')->unsigned();
+            $table->integer('user_id')->unsigned();
+            $table->timestamps();
+
+            // Unique index for book_id + user_id to prevent duplicate ratings
+            $table->unique(['book_id', 'user_id']);
+        });
+    }
+
+    public function down()
+    {
+        Schema::dropIfExists('ratings');
+    }
+}
+```
+
+### Modelo Rating
+
+```php
+<?php
+
+namespace App;
+
+use Illuminate\Database\Eloquent\Model;
+
+class Rating extends Model
+{
+    protected $fillable = [
+        'rating',
+        'book_id',
+        'user_id'
+    ];
+
+    protected $casts = [
+        'rating' => 'integer',
+        'book_id' => 'integer',
+        'user_id' => 'integer'
+    ];
+}
+```
+
+### RatingController
+
+```php
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Rating;
+use App\Services\BookService;
+use App\Services\UserService;
+use App\Traits\ApiResponser;
+use Illuminate\Http\Request;
+use Illuminate\Http\Response;
+
+class RatingController extends Controller
+{
+    use ApiResponser;
+
+    public $bookService;
+    public $userService;
+
+    public function __construct(BookService $bookService, UserService $userService)
+    {
+        $this->bookService = $bookService;
+        $this->userService = $userService;
+    }
+
+    public function index()
+    {
+        $ratings = Rating::all();
+        return $this->successResponse($ratings);
+    }
+
+    public function store(Request $request)
+    {
+        // Validar que el libro existe
+        try {
+            $this->bookService->obtainBook($request->book_id);
+        } catch (\Exception $e) {
+            return $this->errorResponse('The book does not exist', Response::HTTP_NOT_FOUND);
+        }
+
+        // Validar que el usuario existe (opcional)
+        try {
+            $this->userService->obtainUser($request->user_id);
+        } catch (\Exception $e) {
+            return $this->errorResponse('The user does not exist', Response::HTTP_NOT_FOUND);
+        }
+
+        // Validar datos de entrada
+        $rules = [
+            'rating' => 'required|integer|min:1|max:5',
+            'book_id' => 'required|integer|min:1',
+            'user_id' => 'required|integer|min:1',
+        ];
+
+        $this->validate($request, $rules);
+
+        try {
+            $rating = Rating::create($request->all());
+            return $this->successResponse($rating, Response::HTTP_CREATED);
+        } catch (\Illuminate\Database\QueryException $e) {
+            // Manejar el caso donde el usuario ya calificó este libro
+            if ($e->getCode() == 23000) { // Integrity constraint violation
+                return $this->errorResponse('User has already rated this book', Response::HTTP_CONFLICT);
+            }
+            throw $e;
+        }
+    }
+
+    public function show($rating)
+    {
+        $rating = Rating::findOrFail($rating);
+        return $this->successResponse($rating);
+    }
+
+    public function update(Request $request, $rating)
+    {
+        $rating = Rating::findOrFail($rating);
+
+        // Validar que el libro existe si se está cambiando
+        if ($request->has('book_id')) {
+            try {
+                $this->bookService->obtainBook($request->book_id);
+            } catch (\Exception $e) {
+                return $this->errorResponse('The book does not exist', Response::HTTP_NOT_FOUND);
+            }
+        }
+
+        // Validar que el usuario existe si se está cambiando
+        if ($request->has('user_id')) {
+            try {
+                $this->userService->obtainUser($request->user_id);
+            } catch (\Exception $e) {
+                return $this->errorResponse('The user does not exist', Response::HTTP_NOT_FOUND);
+            }
+        }
+
+        $rules = [
+            'rating' => 'integer|min:1|max:5',
+            'book_id' => 'integer|min:1',
+            'user_id' => 'integer|min:1',
+        ];
+
+        $this->validate($request, $rules);
+
+        $rating->fill($request->all());
+
+        if ($rating->isClean()) {
+            return $this->errorResponse('At least one value must change', Response::HTTP_UNPROCESSABLE_ENTITY);
+        }
+
+        try {
+            $rating->save();
+            return $this->successResponse($rating);
+        } catch (\Illuminate\Database\QueryException $e) {
+            if ($e->getCode() == 23000) {
+                return $this->errorResponse('This update would create a duplicate rating', Response::HTTP_CONFLICT);
+            }
+            throw $e;
+        }
+    }
+
+    public function destroy($rating)
+    {
+        $rating = Rating::findOrFail($rating);
+        $rating->delete();
+        return $this->successResponse($rating);
+    }
+
+    /**
+     * Get ratings for a specific book
+     */
+    public function getBookRatings($bookId)
+    {
+        // Validar que el libro existe
+        try {
+            $this->bookService->obtainBook($bookId);
+        } catch (\Exception $e) {
+            return $this->errorResponse('The book does not exist', Response::HTTP_NOT_FOUND);
+        }
+
+        $ratings = Rating::where('book_id', $bookId)->get();
+
+        // Calcular estadísticas
+        $stats = [
+            'book_id' => $bookId,
+            'total_ratings' => $ratings->count(),
+            'average_rating' => $ratings->avg('rating'),
+            'ratings' => $ratings
+        ];
+
+        return $this->successResponse($stats);
+    }
+
+    /**
+     * Get ratings by a specific user
+     */
+    public function getUserRatings($userId)
+    {
+        // Validar que el usuario existe
+        try {
+            $this->userService->obtainUser($userId);
+        } catch (\Exception $e) {
+            return $this->errorResponse('The user does not exist', Response::HTTP_NOT_FOUND);
+        }
+
+        $ratings = Rating::where('user_id', $userId)->get();
+        return $this->successResponse($ratings);
+    }
+}
+```
+
+### Servicios para Consumir otros Microservicios
+
+#### BookService.php
+```php
+<?php
+
+namespace App\Services;
+
+use App\Traits\ConsumesExternalService;
+
+class BookService
+{
+    use ConsumesExternalService;
+
+    public $baseUri;
+    public $secret;
+
+    public function __construct()
+    {
+        $this->baseUri = env('BOOKS_SERVICE_BASE_URL');
+        $this->secret = env('BOOKS_SERVICE_SECRET');
+
+        if (empty($this->baseUri)) {
+            throw new \RuntimeException('BOOKS_SERVICE_BASE_URL is not configured in .env file');
+        }
+    }
+
+    public function obtainBook($book)
+    {
+        return $this->performRequest('GET', "/books/{$book}");
+    }
+}
+```
+
+#### UserService.php
+```php
+<?php
+
+namespace App\Services;
+
+use App\Traits\ConsumesExternalService;
+
+class UserService
+{
+    use ConsumesExternalService;
+
+    public $baseUri;
+    public $secret;
+
+    public function __construct()
+    {
+        $this->baseUri = env('USERS_SERVICE_BASE_URL');
+        $this->secret = env('USERS_SERVICE_SECRET');
+
+        if (empty($this->baseUri)) {
+            throw new \RuntimeException('USERS_SERVICE_BASE_URL is not configured in .env file');
+        }
+    }
+
+    public function obtainUser($user)
+    {
+        return $this->performRequest('GET', "/users/{$user}");
+    }
+}
+```
+
+### Configuración de Variables de Entorno
+
+Crea el archivo `LumenRatingsApi/.env`:
+
+```env
+APP_NAME=LumenRatingsApi
+APP_ENV=local
+APP_KEY=
+APP_DEBUG=true
+APP_URL=http://localhost:8004
+APP_TIMEZONE=UTC
+
+DB_CONNECTION=sqlite
+DB_DATABASE=/ruta/completa/a/LumenRatingsApi/database/ratings.sqlite
+
+# URLs de otros servicios que consumiremos
+BOOKS_SERVICE_BASE_URL=http://localhost:8002
+USERS_SERVICE_BASE_URL=http://localhost:8001
+
+LOG_CHANNEL=stack
+```
+
+### Rutas del Servicio de Ratings
+
+Edita `routes/web.php`:
+
+```php
+<?php
+
+$router->get('/ratings', 'RatingController@index');
+$router->post('/ratings', 'RatingController@store');
+$router->get('/ratings/{rating}', 'RatingController@show');
+$router->put('/ratings/{rating}', 'RatingController@update');
+$router->patch('/ratings/{rating}', 'RatingController@update');
+$router->delete('/ratings/{rating}', 'RatingController@destroy');
+
+// Rutas adicionales para obtener ratings por libro y usuario
+$router->get('/books/{bookId}/ratings', 'RatingController@getBookRatings');
+$router->get('/users/{userId}/ratings', 'RatingController@getUserRatings');
+```
+
+### Integración con el Gateway
+
+#### Configuración en el Gateway
+
+Agrega al archivo `LumenGatewayApi/config/services.php`:
+
+```php
+return [
+    'authors' => [
+        'base_uri' => env('AUTHORS_SERVICE_BASE_URL'),
+        'secret' => env('AUTHORS_SERVICE_SECRET'),
+    ],
+
+    'books' => [
+        'base_uri' => env('BOOKS_SERVICE_BASE_URL'),
+        'secret' => env('BOOKS_SERVICE_SECRET'),
+    ],
+
+    'reviews' => [
+        'base_uri' => env('REVIEWS_SERVICE_BASE_URL'),
+        'secret' => env('REVIEWS_SERVICE_SECRET'),
+    ],
+
+    'ratings' => [
+        'base_uri' => env('RATINGS_SERVICE_BASE_URL'),
+        'secret' => env('RATINGS_SERVICE_SECRET'),
+    ],
+];
+```
+
+#### Variables de entorno en `LumenGatewayApi/.env`:
+
+```env
+# Ratings Service Configuration
+RATINGS_SERVICE_BASE_URL=http://localhost:8004
+RATINGS_SERVICE_SECRET=
+```
+
+#### RatingService en el Gateway
+
+Crea `LumenGatewayApi/app/Services/RatingService.php`:
+
+```php
+<?php
+
+namespace App\Services;
+
+use App\Traits\ConsumesExternalService;
+
+class RatingService
+{
+    use ConsumesExternalService;
+
+    public $baseUri;
+    public $secret;
+
+    public function __construct()
+    {
+        $this->baseUri = config('services.ratings.base_uri');
+        $this->secret = config('services.ratings.secret');
+
+        if (empty($this->baseUri)) {
+            throw new \RuntimeException('RATINGS_SERVICE_BASE_URL is not configured in .env file');
+        }
+    }
+
+    public function obtainRatings()
+    {
+        return $this->performRequest('GET', '/ratings');
+    }
+
+    public function createRating($data)
+    {
+        return $this->performRequest('POST', '/ratings', $data);
+    }
+
+    public function obtainRating($rating)
+    {
+        return $this->performRequest('GET', "/ratings/{$rating}");
+    }
+
+    public function editRating($data, $rating)
+    {
+        return $this->performRequest('PUT', "/ratings/{$rating}", $data);
+    }
+
+    public function deleteRating($rating)
+    {
+        return $this->performRequest('DELETE', "/ratings/{$rating}");
+    }
+
+    public function obtainBookRatings($bookId)
+    {
+        return $this->performRequest('GET', "/books/{$bookId}/ratings");
+    }
+
+    public function obtainUserRatings($userId)
+    {
+        return $this->performRequest('GET', "/users/{$userId}/ratings");
+    }
+}
+```
+
+#### RatingController en el Gateway
+
+Crea `LumenGatewayApi/app/Http/Controllers/RatingController.php`:
+
+```php
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Traits\ApiResponser;
+use App\Services\RatingService;
+use App\Services\BookService;
+use App\Services\AuthorService;
+use Illuminate\Http\Request;
+use Illuminate\Http\Response;
+
+class RatingController extends Controller
+{
+    use ApiResponser;
+
+    public $ratingService;
+    public $bookService;
+    public $authorService;
+
+    public function __construct(RatingService $ratingService, BookService $bookService, AuthorService $authorService)
+    {
+        $this->ratingService = $ratingService;
+        $this->bookService = $bookService;
+        $this->authorService = $authorService;
+    }
+
+    public function index()
+    {
+        return $this->successResponse($this->ratingService->obtainRatings());
+    }
+
+    public function store(Request $request)
+    {
+        // Validar que el libro existe
+        if ($request->has('book_id')) {
+            try {
+                $this->bookService->obtainBook($request->book_id);
+            } catch (\Exception $e) {
+                return $this->errorResponse('The book does not exist', Response::HTTP_NOT_FOUND);
+            }
+        }
+
+        // Validar que el usuario existe
+        if ($request->has('user_id')) {
+            try {
+                $this->authorService->obtainAuthor($request->user_id);
+            } catch (\Exception $e) {
+                return $this->errorResponse('The user does not exist', Response::HTTP_NOT_FOUND);
+            }
+        }
+
+        return $this->successResponse(
+            $this->ratingService->createRating($request->all()),
+            Response::HTTP_CREATED
+        );
+    }
+
+    public function show($rating)
+    {
+        return $this->successResponse($this->ratingService->obtainRating($rating));
+    }
+
+    public function update(Request $request, $rating)
+    {
+        // Validar que el libro existe si se está actualizando
+        if ($request->has('book_id')) {
+            try {
+                $this->bookService->obtainBook($request->book_id);
+            } catch (\Exception $e) {
+                return $this->errorResponse('The book does not exist', Response::HTTP_NOT_FOUND);
+            }
+        }
+
+        // Validar que el usuario existe si se está actualizando
+        if ($request->has('user_id')) {
+            try {
+                $this->authorService->obtainAuthor($request->user_id);
+            } catch (\Exception $e) {
+                return $this->errorResponse('The user does not exist', Response::HTTP_NOT_FOUND);
+            }
+        }
+
+        return $this->successResponse($this->ratingService->editRating($request->all(), $rating));
+    }
+
+    public function destroy($rating)
+    {
+        return $this->successResponse($this->ratingService->deleteRating($rating));
+    }
+
+    public function getBookRatings($bookId)
+    {
+        return $this->successResponse($this->ratingService->obtainBookRatings($bookId));
+    }
+
+    public function getUserRatings($userId)
+    {
+        return $this->successResponse($this->ratingService->obtainUserRatings($userId));
+    }
+}
+```
+
+#### Rutas en el Gateway
+
+Agrega a `LumenGatewayApi/routes/web.php`:
+
+```php
+/**
+ * Ratings routes
+ */
+$router->get('/ratings', 'RatingController@index');
+$router->post('/ratings', 'RatingController@store');
+$router->get('/ratings/{rating}', 'RatingController@show');
+$router->put('/ratings/{rating}', 'RatingController@update');
+$router->patch('/ratings/{rating}', 'RatingController@update');
+$router->delete('/ratings/{rating}', 'RatingController@destroy');
+
+// Rutas adicionales
+$router->get('/books/{bookId}/ratings', 'RatingController@getBookRatings');
+$router->get('/users/{userId}/ratings', 'RatingController@getUserRatings');
+```
+
+### Endpoints Disponibles
+
+Una vez integrado con el Gateway, los endpoints serán:
+
+- `GET http://localhost:8000/ratings` - Listar todas las calificaciones
+- `POST http://localhost:8000/ratings` - Crear una calificación
+- `GET http://localhost:8000/ratings/{id}` - Obtener una calificación específica
+- `PUT http://localhost:8000/ratings/{id}` - Actualizar una calificación
+- `DELETE http://localhost:8000/ratings/{id}` - Eliminar una calificación
+- `GET http://localhost:8000/books/{bookId}/ratings` - Obtener calificaciones de un libro
+- `GET http://localhost:8000/users/{userId}/ratings` - Obtener calificaciones de un usuario
+
+### Inicio del Servicio
+
+```bash
+cd LumenRatingsApi
+php -S localhost:8004 -t public
+```
+
+---
+
 ## Pruebas y Validación
 
 ### 1. Probar el Microservicio Directamente
@@ -1003,7 +1628,9 @@ curl -X POST http://localhost:8000/reviews \
 # Debe retornar un error 404
 ```
 
-### 4. Script de Prueba Completo
+### 4. Scripts de Prueba
+
+#### Script de Prueba para Reviews
 
 Crea un archivo `test_reviews.sh`:
 
@@ -1034,14 +1661,68 @@ curl -X POST $GATEWAY_URL/reviews \
 echo ""
 echo ""
 
-echo "=== FIN DE PRUEBAS ==="
+echo "=== FIN DE PRUEBAS DE REVIEWS ==="
 ```
 
-Ejecuta el script:
+#### Script de Prueba para Ratings
+
+Crea un archivo `test_ratings.sh`:
 
 ```bash
-chmod +x test_reviews.sh
+#!/bin/bash
+
+GATEWAY_URL="http://localhost:8000"
+
+echo "=== PRUEBAS DEL SERVICIO DE RATINGS ==="
+echo ""
+
+echo "1. Crear una calificación..."
+curl -X POST $GATEWAY_URL/ratings \
+  -H "Content-Type: application/json" \
+  -d '{"rating":5,"book_id":1,"user_id":1}'
+echo ""
+echo ""
+
+echo "2. Listar todas las calificaciones..."
+curl $GATEWAY_URL/ratings
+echo ""
+echo ""
+
+echo "3. Obtener calificaciones de un libro..."
+curl $GATEWAY_URL/books/1/ratings
+echo ""
+echo ""
+
+echo "4. Intentar crear calificación duplicada (debe fallar)..."
+curl -X POST $GATEWAY_URL/ratings \
+  -H "Content-Type: application/json" \
+  -d '{"rating":4,"book_id":1,"user_id":1}'
+echo ""
+echo ""
+
+echo "5. Intentar crear calificación con libro inexistente..."
+curl -X POST $GATEWAY_URL/ratings \
+  -H "Content-Type: application/json" \
+  -d '{"rating":5,"book_id":99999,"user_id":1}'
+echo ""
+echo ""
+
+echo "6. Intentar crear calificación con usuario inexistente..."
+curl -X POST $GATEWAY_URL/ratings \
+  -H "Content-Type: application/json" \
+  -d '{"rating":5,"book_id":1,"user_id":99999}'
+echo ""
+echo ""
+
+echo "=== FIN DE PRUEBAS DE RATINGS ==="
+```
+
+Ejecuta los scripts:
+
+```bash
+chmod +x test_reviews.sh test_ratings.sh
 bash test_reviews.sh
+bash test_ratings.sh
 ```
 
 ---
@@ -1087,19 +1768,23 @@ bash test_reviews.sh
 
 ## Ejercicios Prácticos
 
-### Ejercicio 1: Servicio de Ratings
+### Ejercicio 1: Servicio de Comentarios
 
-Crea un servicio de Ratings que:
-- Permita calificar libros (1-5 estrellas)
-- Valide que el libro existe antes de crear un rating
+Crea un servicio de Comentarios que:
+- Permita comentarios cortos en libros (máximo 140 caracteres, estilo Twitter)
+- Valide que el libro existe antes de crear un comentario
+- Permita múltiples comentarios por usuario/libro
+- Incluya timestamps para ordenar comentarios cronológicamente
 - Se integre con el Gateway
 
-### Ejercicio 2: Servicio de Wishlist
+### Ejercicio 2: Servicio de Favoritos (Wishlist)
 
 Crea un servicio de Wishlist que:
 - Permita a los usuarios agregar libros a su lista de deseos
 - Valide que el libro existe
 - Consuma información del servicio de Books para mostrar detalles
+- Permita agregar/quitar libros de la wishlist
+- Se integre con el Gateway
 
 ### Ejercicio 3: Servicio de Recommendations
 
